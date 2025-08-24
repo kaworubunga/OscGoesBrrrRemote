@@ -5,6 +5,8 @@ import GameDevice from "./GameDevice";
 import {DeviceFeature} from "./Buttplug";
 import {SubLogger} from "./services/LoggerService";
 import OgbConfigService from "./services/OgbConfigService";
+import PIDController from "node-pid-controller";
+import {date} from "zod";
 
 export default class Bridge {
     private fftValue = 0;
@@ -152,6 +154,14 @@ class BridgeToy {
     linearTarget = 0;
     linearVelocity = 0;
     lastLinearSuck = 0;
+    // PID for ScalarCmd-based features (speed control)
+    private pid?: PIDController;
+    private lastPidTunings?: {kp: number; ki: number; kd: number};
+    private pidSetpointSmoothed: number = 0;
+    private pidOutputSmoothed: number = 0;
+    private pidSetpointPeak: number = 0; // peak-hold envelope
+    private pidPrevTarget: number = 0;   // previous targetSpeed for rising-edge detection
+    private pidHeadroom: number = 0;     // extra allowance above target
 
     constructor(bioFeature: DeviceFeature, configMap: Map<string,string>, osc: OscConnection) {
         this.bioFeature = bioFeature;
@@ -207,7 +217,7 @@ class BridgeToy {
         }
 
         const timeDelta = Math.min(timeDeltaReal, 250); // safety limited
-        const motionBased = !this.getConfigBool('linear', true);
+        const motionBased = !this.getConfigBool('linear', true) || this.getConfigBool('pid', false);
 
         const sources = this.getRelevantSources(globalSources);
         let level = 0;
@@ -336,7 +346,160 @@ class BridgeToy {
             if (this.bioFeature.type == 'rotate') {
                 this.bioFeature.setLevel(level * (motionBasedBackward ? -1 : 1));
             } else {
-                this.bioFeature.setLevel(level);
+                // console.log(`level=${level} time=${Date.now()}`)
+                // PID mode for ScalarCmd devices (output-speed control with headroom limiter)
+                const usePid = this.getConfigBool('pid', false);
+                if (usePid) {
+                    const dt = Math.max(timeDelta, 1) / 1000; // seconds
+
+                    // Conservative tracking to avoid saturation
+                    const kp = this.getConfigNumber('kp', 0.09);
+                    const ki = this.getConfigNumber('ki', 0.008);
+                    const kd = this.getConfigNumber('kd', 0.04);
+                    const kff = this.getConfigNumber('pidKff', 0.85);
+                    const outGain = this.getConfigNumber('pidOutGain', 1.0);
+
+                    const outMin = this.getConfigNumber('pidMin', 0);
+                    const outMax = this.getConfigNumber('pidMax', 1);
+
+                    // Attack/Release smoothing for setpoint
+                    const attackMs = this.getConfigNumber('pidAttackMs', 60);
+                    const releaseMs = this.getConfigNumber('pidReleaseMs', 500);
+                    let attackA = 1 - Math.exp(- (timeDelta > 0 ? timeDelta : 1) / Math.max(attackMs, 1));
+                    const releaseA = 1 - Math.exp(- (timeDelta > 0 ? timeDelta : 1) / Math.max(releaseMs, 1));
+
+                    // Peak-hold envelope (decays faster to avoid sticking)
+                    const peakDecayPerSec = this.getConfigNumber('pidPeakDecayPerSec', 2.5);
+                    const peakDecay = Math.exp(-peakDecayPerSec * dt);
+
+                    // Zero-region behavior
+                    const zeroEps = this.getConfigNumber('pidZeroEpsilon', 0.03);
+                    const zeroDecayPerSec = this.getConfigNumber('pidZeroDecayPerSec', 2.0);
+
+                    // Base slew limit (scaled by target later)
+                    const slewPerSecHigh = this.getConfigNumber('pidSlewPerSec', 0.6);
+                    const slewPerSecLow = this.getConfigNumber('pidSlewPerSecLow', 0.08); // STRONGER low-end damping
+
+                    // Headroom limiter (scaled by target)
+                    const headroomMaxBase = this.getConfigNumber('pidHeadroomMax', 0.08);
+                    const headroomRiseBoost = this.getConfigNumber('pidHeadroomRiseBoost', 0.02);
+                    const headroomDecayPerSec = this.getConfigNumber('pidHeadroomDecayPerSec', 3.0);
+                    const headroomScale = this.getConfigNumber('pidHeadroomScale', 1.0);
+                    const headroomDecay = Math.exp(-headroomDecayPerSec * dt);
+
+                    // Feed-forward taper near zero
+                    const kffLow = this.getConfigNumber('pidKffLow', 0.25); // STRONGER low-end damping
+
+                    // Low-end cap multiplier to prevent outrunning at small targets
+                    const lowCapGain = this.getConfigNumber('pidLowCapGain', 0.8); // finalCap = target*(1+lowCapGain*target)
+
+                    // Tiny region threshold for slower rises (slightly higher)
+                    const tinyThresh = this.getConfigNumber('pidTinyThreshold', 0.18);
+
+                    if (!this.pid || !this.lastPidTunings
+                        || this.lastPidTunings.kp !== kp
+                        || this.lastPidTunings.ki !== ki
+                        || this.lastPidTunings.kd !== kd) {
+                        this.pid = new PIDController(kp, ki, kd);
+                        this.lastPidTunings = { kp, ki, kd };
+                        this.pidSetpointSmoothed = level;
+                        this.pidSetpointPeak = level;
+                        this.pidOutputSmoothed = this.bioFeature.lastLevel;
+                        this.pidPrevTarget = level;
+                        this.pidHeadroom = 0;
+                    }
+
+                    // Attack/Release smoothing
+                    const spPrev = this.pidSetpointSmoothed;
+                    // We will adjust attack further after computing targetSpeed to slow very small rises
+                    this.pidSetpointSmoothed = spPrev + attackA * Math.max(0, level - spPrev) + releaseA * Math.min(0, level - spPrev);
+
+                    // Peak-hold with exponential decay
+                    this.pidSetpointPeak = Math.max(level, this.pidSetpointPeak * peakDecay);
+
+                    // Preliminary target (before tapering)
+                    let targetSpeed = Math.max(this.pidSetpointSmoothed, this.pidSetpointPeak);
+
+                    // Additional rise throttling for tiny targets (helps low-input “too fast”)
+                    if (targetSpeed < 0.12) {
+                        const tinyAttackMs = Math.max(attackMs, 90);
+                        attackA = 1 - Math.exp(- (timeDelta > 0 ? timeDelta : 1) / tinyAttackMs);
+                        // recompute smoothed using slower tiny attack
+                        this.pidSetpointSmoothed = spPrev + attackA * Math.max(0, level - spPrev) + releaseA * Math.min(0, level - spPrev);
+                        targetSpeed = Math.max(this.pidSetpointSmoothed, this.pidSetpointPeak);
+                    }
+
+                    // Measured is previous output speed
+                    const measuredOutputSpeed = this.bioFeature.lastLevel;
+
+                    // Zero-region handling
+                    if (targetSpeed < zeroEps && Math.abs(measuredOutputSpeed) < zeroEps) {
+                        this.pid = new PIDController(kp, ki, kd);
+                        this.lastPidTunings = { kp, ki, kd };
+                        this.pidSetpointSmoothed = 0;
+                        this.pidSetpointPeak = 0;
+                        this.pidPrevTarget = 0;
+                        // decay any residual output toward 0
+                        const decay = Math.exp(-zeroDecayPerSec * dt);
+                        this.pidOutputSmoothed = this.pidOutputSmoothed * decay;
+                        if (Math.abs(this.pidOutputSmoothed) < zeroEps) this.pidOutputSmoothed = 0;
+                        this.pidHeadroom = 0;
+
+                        this.bioFeature.setLevel(this.clamp(this.pidOutputSmoothed, outMin, outMax));
+                    } else {
+                        // Target-scaled feed-forward (low near zero, full at high input)
+                        const kffEff = kffLow + (kff - kffLow) * targetSpeed;
+
+                        // Target-scaled slew (slow near zero, your configured value at high input)
+                        const slewEff = slewPerSecLow + (slewPerSecHigh - slewPerSecLow) * targetSpeed;
+                        const maxDeltaPerTick = slewEff * dt;
+
+                        this.pid.setTarget(targetSpeed);
+                        if (typeof this.pid.setDt === 'function') this.pid.setDt(dt);
+
+                        // PID correction + tapered feed-forward
+                        let pidTerm = this.pid.update(measuredOutputSpeed);
+                        if (!isFinite(pidTerm)) pidTerm = measuredOutputSpeed;
+
+                        let outSpeed = (kffEff * targetSpeed + pidTerm) * outGain;
+
+                        // Clamp raw controller output
+                        outSpeed = this.clamp(outSpeed, outMin, outMax);
+
+                        // Adaptive output smoothing: slower on falls; and slower when target is tiny
+                        const outPrev = this.pidOutputSmoothed;
+                        const rising = outSpeed > outPrev;
+                        let outAlpha = rising ? 0.35 : 0.22;
+                        if (targetSpeed < 0.15) {
+                            outAlpha = rising ? 0.25 : 0.18; // damp more at low targets
+                        }
+                        const outSmoothed = outAlpha * outSpeed + (1 - outAlpha) * outPrev;
+
+                        // Slew limit
+                        const delta = outSmoothed - outPrev;
+                        let limited = outPrev + this.clamp(delta, -maxDeltaPerTick, maxDeltaPerTick);
+
+                        // Headroom envelope: decay and small boost on rising edges (scaled by target)
+                        this.pidHeadroom = Math.min(
+                            headroomMaxBase * (1 + headroomScale * targetSpeed),
+                            this.pidHeadroom * headroomDecay + (rising ? headroomRiseBoost : 0)
+                        );
+                        // Limit final output to target + headroom (headroom is small near zero)
+                        const headroomCap = this.clamp(targetSpeed + this.pidHeadroom, outMin, outMax);
+                        limited = Math.min(limited, headroomCap);
+
+                        // Update prev target for next edge detection
+                        this.pidPrevTarget = targetSpeed;
+
+                        this.pidOutputSmoothed = limited;
+
+                        const finalOut = this.clamp(this.pidOutputSmoothed, outMin, outMax);
+                        this.bioFeature.setLevel(finalOut);
+                    }
+                } else {
+                    // Passthrough: use input speed directly as output speed
+                    this.bioFeature.setLevel(level);
+                }
             }
         }
 
